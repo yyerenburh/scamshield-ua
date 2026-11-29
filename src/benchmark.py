@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from classifier import DEFAULT_MODEL, ChatClient, ClassificationError, classify
+from classifier import DEFAULT_MODEL, DEFAULT_PROMPT_VERSION, ChatClient, ClassificationError, classify
 from dataset import DEFAULT_DATASET, load_messages
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
@@ -36,7 +36,12 @@ def compute_metrics(y_true: list[str], y_pred: list[str | None]) -> dict:
     }
 
 
-def run_benchmark(dataset_path: Path | str, client: ChatClient | None = None, model: str = DEFAULT_MODEL) -> dict:
+def run_benchmark(
+    dataset_path: Path | str,
+    client: ChatClient | None = None,
+    model: str = DEFAULT_MODEL,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+) -> dict:
     """Класифікує всі повідомлення датасету і повертає звіт."""
     messages = load_messages(dataset_path)
     items = []
@@ -44,7 +49,7 @@ def run_benchmark(dataset_path: Path | str, client: ChatClient | None = None, mo
     for msg in messages:
         t0 = time.perf_counter()
         try:
-            result = classify(msg.text, client=client, model=model)
+            result = classify(msg.text, client=client, model=model, prompt_version=prompt_version)
             pred, confidence, reason = result.label, result.confidence, result.reason
         except ClassificationError as exc:
             pred, confidence, reason = None, None, str(exc)
@@ -59,6 +64,7 @@ def run_benchmark(dataset_path: Path | str, client: ChatClient | None = None, mo
         })
     return {
         "model": model,
+        "prompt_version": prompt_version,
         "dataset": str(dataset_path),
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "seconds_total": round(time.perf_counter() - start, 2),
@@ -72,7 +78,9 @@ def save_report(report: dict, results_dir: Path = RESULTS_DIR) -> Path:
     results_dir.mkdir(parents=True, exist_ok=True)
     safe_model = report["model"].replace(":", "_").replace("/", "_")
     stamp = report["timestamp"].replace(":", "").replace("-", "")
-    path = results_dir / f"benchmark_{safe_model}_{stamp}.json"
+    dataset = Path(report.get("dataset", "data")).stem
+    prompt = report.get("prompt_version", "unknown")
+    path = results_dir / f"benchmark_{safe_model}_{prompt}_{dataset}_{stamp}.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
@@ -81,12 +89,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Бенчмарк ScamShield UA")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
+    parser.add_argument("--prompt", default=DEFAULT_PROMPT_VERSION, help="версія промпту (v1, v2, v3)")
     args = parser.parse_args()
 
-    report = run_benchmark(args.dataset, model=args.model)
+    report = run_benchmark(args.dataset, model=args.model, prompt_version=args.prompt)
     path = save_report(report)
     m = report["metrics"]
-    print(f"Модель: {report['model']}, час: {report['seconds_total']} с")
+    print(f"Модель: {report['model']}, промпт: {report['prompt_version']}, час: {report['seconds_total']} с")
     print(f"accuracy={m['accuracy']:.3f} precision={m['precision']:.3f} "
           f"recall={m['recall']:.3f} f1={m['f1']:.3f} errors={m['errors']}")
     print(f"confusion: {m['confusion']}")

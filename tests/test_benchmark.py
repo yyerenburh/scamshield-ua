@@ -3,6 +3,7 @@ import json
 import pytest
 
 from benchmark import compute_metrics, run_benchmark, save_report
+from classifier import PROMPTS
 from conftest import answer
 
 
@@ -49,15 +50,19 @@ def test_run_benchmark_with_fake_client(tmp_csv, make_client):
             return answer("legit")
         return "не json"
 
-    report = run_benchmark(path, client=make_client(responder), model="fake")
+    client = make_client(responder)
+    report = run_benchmark(path, client=client, model="fake", prompt_version="v2")
     assert report["model"] == "fake"
+    assert report["prompt_version"] == "v2"
+    assert all(call["messages"][0]["content"] == PROMPTS["v2"] for call in client.calls)
     assert [i["predicted"] for i in report["items"]] == ["scam", "legit", None]
     assert report["metrics"]["errors"] == 1
     assert report["metrics"]["confusion"]["tp"] == 1
 
 
 def test_save_report_writes_json(tmp_path):
-    report = {"model": "qwen3.5:9b", "timestamp": "2026-11-29T12:00:00", "metrics": {}, "items": []}
+    report = {"model": "qwen3.5:9b", "prompt_version": "v2", "dataset": "data/hard_cases.csv",
+              "timestamp": "2026-11-29T12:00:00", "metrics": {}, "items": []}
     path = save_report(report, results_dir=tmp_path)
-    assert path.name == "benchmark_qwen3.5_9b_20261129T120000.json"
+    assert path.name == "benchmark_qwen3.5_9b_v2_hard_cases_20261129T120000.json"
     assert json.loads(path.read_text(encoding="utf-8")) == report

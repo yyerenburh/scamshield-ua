@@ -1,11 +1,13 @@
 import pytest
 
 from classifier import (
+    PROMPTS,
     SYSTEM_PROMPT,
     Classification,
     ClassificationError,
     build_messages,
     classify,
+    get_prompt,
     parse_response,
 )
 from conftest import answer
@@ -57,3 +59,36 @@ def test_classify_propagates_bad_response(make_client):
     client = make_client(lambda kwargs: "{}")
     with pytest.raises(ClassificationError):
         classify("текст", client=client)
+
+
+def test_get_prompt_known_versions():
+    assert get_prompt("v1") == PROMPTS["v1"]
+    assert get_prompt("v2") == PROMPTS["v2"]
+    assert PROMPTS["v1"] != PROMPTS["v2"]
+
+
+def test_get_prompt_unknown_version():
+    with pytest.raises(ValueError, match="v99"):
+        get_prompt("v99")
+
+
+def test_build_messages_uses_prompt_version():
+    assert build_messages("текст", "v2")[0]["content"] == PROMPTS["v2"]
+
+
+def test_classify_passes_prompt_version(make_client):
+    client = make_client(lambda kwargs: answer("legit"))
+    classify("текст", client=client, prompt_version="v2")
+    assert client.calls[0]["messages"][0]["content"] == PROMPTS["v2"]
+
+
+def test_classify_unknown_prompt_does_not_call_model(make_client):
+    client = make_client(lambda kwargs: answer("legit"))
+    with pytest.raises(ValueError):
+        classify("текст", client=client, prompt_version="nope")
+    assert client.calls == []
+
+
+def test_default_prompt_is_v3():
+    assert SYSTEM_PROMPT == PROMPTS["v3"]
+    assert build_messages("текст")[0]["content"] == PROMPTS["v3"]
