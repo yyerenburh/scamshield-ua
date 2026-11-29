@@ -1,0 +1,100 @@
+"""Бенчмарк класифікатора на датасеті; результати зберігаються в results/."""
+
+import argparse
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+
+from classifier import DEFAULT_MODEL, ChatClient, ClassificationError, classify
+from dataset import DEFAULT_DATASET, load_messages
+
+RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
+
+
+def compute_metrics(y_true: list[str], y_pred: list[str | None]) -> dict:
+    """Рахує метрики; клас scam вважається позитивним. None — помилка класифікації."""
+    if len(y_true) != len(y_pred):
+        raise ValueError("списки різної довжини")
+    tp = sum(t == "scam" and p == "scam" for t, p in zip(y_true, y_pred))
+    tn = sum(t == "legit" and p == "legit" for t, p in zip(y_true, y_pred))
+    fp = sum(t == "legit" and p == "scam" for t, p in zip(y_true, y_pred))
+    fn = sum(t == "scam" and p == "legit" for t, p in zip(y_true, y_pred))
+    errors = sum(p is None for p in y_pred)
+    total = len(y_true)
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {
+        "total": total,
+        "accuracy": (tp + tn) / total if total else 0.0,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "confusion": {"tp": tp, "tn": tn, "fp": fp, "fn": fn},
+        "errors": errors,
+    }
+
+
+def run_benchmark(dataset_path: Path | str, client: ChatClient | None = None, model: str = DEFAULT_MODEL) -> dict:
+    """Класифікує всі повідомлення датасету і повертає звіт."""
+    messages = load_messages(dataset_path)
+    items = []
+    start = time.perf_counter()
+    for msg in messages:
+        t0 = time.perf_counter()
+        try:
+            result = classify(msg.text, client=client, model=model)
+            pred, confidence, reason = result.label, result.confidence, result.reason
+        except ClassificationError as exc:
+            pred, confidence, reason = None, None, str(exc)
+        items.append({
+            "text": msg.text,
+            "source": msg.source,
+            "label": msg.label,
+            "predicted": pred,
+            "confidence": confidence,
+            "reason": reason,
+            "seconds": round(time.perf_counter() - t0, 3),
+        })
+    return {
+        "model": model,
+        "dataset": str(dataset_path),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "seconds_total": round(time.perf_counter() - start, 2),
+        "metrics": compute_metrics([i["label"] for i in items], [i["predicted"] for i in items]),
+        "items": items,
+    }
+
+
+def save_report(report: dict, results_dir: Path = RESULTS_DIR) -> Path:
+    """Зберігає звіт у JSON; назва містить модель і час запуску."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    safe_model = report["model"].replace(":", "_").replace("/", "_")
+    stamp = report["timestamp"].replace(":", "").replace("-", "")
+    path = results_dir / f"benchmark_{safe_model}_{stamp}.json"
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Бенчмарк ScamShield UA")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
+    args = parser.parse_args()
+
+    report = run_benchmark(args.dataset, model=args.model)
+    path = save_report(report)
+    m = report["metrics"]
+    print(f"Модель: {report['model']}, час: {report['seconds_total']} с")
+    print(f"accuracy={m['accuracy']:.3f} precision={m['precision']:.3f} "
+          f"recall={m['recall']:.3f} f1={m['f1']:.3f} errors={m['errors']}")
+    print(f"confusion: {m['confusion']}")
+    for item in report["items"]:
+        if item["predicted"] != item["label"]:
+            print(f"  ✗ [{item['label']}→{item['predicted']}] {item['text'][:80]}")
+    print(f"Звіт: {path}")
+
+
+if __name__ == "__main__":
+    main()
