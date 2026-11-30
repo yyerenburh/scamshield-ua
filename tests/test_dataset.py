@@ -45,3 +45,12 @@ def test_hard_cases_dataset_is_balanced_and_separate():
     assert len({m.text for m in hard}) == len(hard)
     main_texts = {m.text for m in load_messages(DEFAULT_DATASET)}
     assert not main_texts & {m.text for m in hard}
+
+
+def test_holdout_dataset_is_balanced_and_separate():
+    holdout = load_messages(DEFAULT_DATASET.parent / "holdout.csv")
+    assert Counter(m.label for m in holdout) == {"scam": 17, "legit": 17}
+    assert len({m.text for m in holdout}) == len(holdout)
+    other = {m.text for name in ("messages.csv", "hard_cases.csv")
+             for m in load_messages(DEFAULT_DATASET.parent / name)}
+    assert not other & {m.text for m in holdout}
