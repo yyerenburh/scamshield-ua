@@ -13,17 +13,26 @@ RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
 
 
 def compute_metrics(y_true: list[str], y_pred: list[str | None]) -> dict:
-    """Рахує метрики; клас scam вважається позитивним. None — помилка класифікації."""
+    """Рахує метрики; клас scam вважається позитивним. None — помилка класифікації.
+
+    verify рахується окремо: для шахрайського повідомлення це м'яке попередження
+    (scam_verify), для легітимного — зайва перевірка (legit_verify), а не хибна тривога.
+    """
     if len(y_true) != len(y_pred):
         raise ValueError("списки різної довжини")
-    tp = sum(t == "scam" and p == "scam" for t, p in zip(y_true, y_pred))
-    tn = sum(t == "legit" and p == "legit" for t, p in zip(y_true, y_pred))
-    fp = sum(t == "legit" and p == "scam" for t, p in zip(y_true, y_pred))
-    fn = sum(t == "scam" and p == "legit" for t, p in zip(y_true, y_pred))
+    pairs = list(zip(y_true, y_pred))
+    tp = pairs.count(("scam", "scam"))
+    fn = pairs.count(("scam", "legit"))
+    scam_verify = pairs.count(("scam", "verify"))
+    tn = pairs.count(("legit", "legit"))
+    fp = pairs.count(("legit", "scam"))
+    legit_verify = pairs.count(("legit", "verify"))
     errors = sum(p is None for p in y_pred)
     total = len(y_true)
+    scam_total = tp + fn + scam_verify
+    legit_total = tn + fp + legit_verify
     precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
+    recall = tp / scam_total if scam_total else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
     return {
         "total": total,
@@ -31,7 +40,13 @@ def compute_metrics(y_true: list[str], y_pred: list[str | None]) -> dict:
         "precision": precision,
         "recall": recall,
         "f1": f1,
-        "confusion": {"tp": tp, "tn": tn, "fp": fp, "fn": fn},
+        # Частка шахрайських, щодо яких користувача попереджено (scam або verify).
+        "warned_recall": (tp + scam_verify) / scam_total if scam_total else 0.0,
+        # Частка легітимних, позначених як scam.
+        "false_alarm_rate": fp / legit_total if legit_total else 0.0,
+        "verify_rate": (scam_verify + legit_verify) / total if total else 0.0,
+        "confusion": {"tp": tp, "tn": tn, "fp": fp, "fn": fn,
+                      "scam_verify": scam_verify, "legit_verify": legit_verify},
         "errors": errors,
     }
 
@@ -89,7 +104,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Бенчмарк ScamShield UA")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
-    parser.add_argument("--prompt", default=DEFAULT_PROMPT_VERSION, help="версія промпту (v1, v2, v3)")
+    parser.add_argument("--prompt", default=DEFAULT_PROMPT_VERSION, help="версія промпту (v1–v5)")
     args = parser.parse_args()
 
     report = run_benchmark(args.dataset, model=args.model, prompt_version=args.prompt)
@@ -98,10 +113,13 @@ def main() -> None:
     print(f"Модель: {report['model']}, промпт: {report['prompt_version']}, час: {report['seconds_total']} с")
     print(f"accuracy={m['accuracy']:.3f} precision={m['precision']:.3f} "
           f"recall={m['recall']:.3f} f1={m['f1']:.3f} errors={m['errors']}")
+    print(f"warned_recall={m['warned_recall']:.3f} false_alarm_rate={m['false_alarm_rate']:.3f} "
+          f"verify_rate={m['verify_rate']:.3f}")
     print(f"confusion: {m['confusion']}")
     for item in report["items"]:
         if item["predicted"] != item["label"]:
-            print(f"  ✗ [{item['label']}→{item['predicted']}] {item['text'][:80]}")
+            mark = "~" if item["predicted"] == "verify" else "✗"
+            print(f"  {mark} [{item['label']}→{item['predicted']}] {item['text'][:80]}")
     print(f"Звіт: {path}")
 
 

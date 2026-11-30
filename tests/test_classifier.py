@@ -1,6 +1,7 @@
 import pytest
 
 from classifier import (
+    DEFAULT_PROMPT_VERSION,
     PROMPTS,
     SYSTEM_PROMPT,
     Classification,
@@ -9,6 +10,7 @@ from classifier import (
     classify,
     get_prompt,
     parse_response,
+    response_schema,
 )
 from conftest import answer
 
@@ -50,7 +52,7 @@ def test_classify_calls_client_with_schema(make_client):
     assert result.confidence == 0.8
     call = client.calls[0]
     assert call["model"] == "test-model"
-    assert call["format"] == Classification.model_json_schema()
+    assert call["format"] == response_schema(DEFAULT_PROMPT_VERSION)
     assert call["options"]["temperature"] == 0
     assert "Код підтвердження: 123456" in call["messages"][1]["content"]
 
@@ -92,3 +94,37 @@ def test_classify_unknown_prompt_does_not_call_model(make_client):
 def test_default_prompt_is_v3():
     assert SYSTEM_PROMPT == PROMPTS["v3"]
     assert build_messages("текст")[0]["content"] == PROMPTS["v3"]
+
+
+def test_response_schema_binary_for_old_versions():
+    for version in ("v1", "v2", "v3"):
+        assert response_schema(version)["properties"]["label"]["enum"] == ["scam", "legit"]
+
+
+def test_response_schema_ternary_for_v4_and_not_shared():
+    assert response_schema("v4")["properties"]["label"]["enum"] == ["scam", "verify", "legit"]
+    # Зміна схеми для старої версії не псує спільну модель.
+    assert Classification.model_json_schema()["properties"]["label"]["enum"] == ["scam", "verify", "legit"]
+
+
+def test_parse_response_rejects_verify_for_binary_version():
+    with pytest.raises(ClassificationError, match="verify"):
+        parse_response(answer("verify"), "v3")
+    assert parse_response(answer("verify"), "v4").label == "verify"
+
+
+def test_build_messages_v4_adds_facts_outside_tags():
+    content = build_messages("Оплатіть мито: ukrposhta-sklad.com", "v4")[1]["content"]
+    assert content.index("</message>") < content.index("System facts")
+    assert "ukrposhta-sklad.com: NOT in the list of official domains" in content
+
+
+def test_build_messages_old_versions_have_no_facts():
+    assert "System facts" not in build_messages("текст novaposhta.ua", "v3")[1]["content"]
+
+
+def test_classify_v4_sends_ternary_schema(make_client):
+    client = make_client(lambda kwargs: answer("verify", 0.7))
+    result = classify("Дія: заявку прийнято", client=client, prompt_version="v4")
+    assert result.label == "verify"
+    assert client.calls[0]["format"]["properties"]["label"]["enum"] == ["scam", "verify", "legit"]

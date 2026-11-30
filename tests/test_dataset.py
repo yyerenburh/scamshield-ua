@@ -41,7 +41,7 @@ def test_real_dataset_is_balanced():
 
 def test_hard_cases_dataset_is_balanced_and_separate():
     hard = load_messages(DEFAULT_DATASET.parent / "hard_cases.csv")
-    assert Counter(m.label for m in hard) == {"scam": 18, "legit": 18}
+    assert Counter(m.label for m in hard) == {"scam": 22, "legit": 22}
     assert len({m.text for m in hard}) == len(hard)
     main_texts = {m.text for m in load_messages(DEFAULT_DATASET)}
     assert not main_texts & {m.text for m in hard}

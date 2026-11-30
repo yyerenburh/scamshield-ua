@@ -10,14 +10,14 @@ from conftest import answer
 def test_compute_metrics_perfect():
     m = compute_metrics(["scam", "legit"], ["scam", "legit"])
     assert m["accuracy"] == 1.0 and m["precision"] == 1.0 and m["recall"] == 1.0 and m["f1"] == 1.0
-    assert m["confusion"] == {"tp": 1, "tn": 1, "fp": 0, "fn": 0}
+    assert m["confusion"] == {"tp": 1, "tn": 1, "fp": 0, "fn": 0, "scam_verify": 0, "legit_verify": 0}
 
 
 def test_compute_metrics_mixed_with_error():
     y_true = ["scam", "scam", "legit", "legit", "scam"]
     y_pred = ["scam", "legit", "scam", "legit", None]
     m = compute_metrics(y_true, y_pred)
-    assert m["confusion"] == {"tp": 1, "tn": 1, "fp": 1, "fn": 1}
+    assert m["confusion"] == {"tp": 1, "tn": 1, "fp": 1, "fn": 1, "scam_verify": 0, "legit_verify": 0}
     assert m["errors"] == 1
     assert m["accuracy"] == pytest.approx(2 / 5)
     assert m["precision"] == pytest.approx(0.5)
@@ -66,3 +66,16 @@ def test_save_report_writes_json(tmp_path):
     path = save_report(report, results_dir=tmp_path)
     assert path.name == "benchmark_qwen3.5_9b_v2_hard_cases_20261129T120000.json"
     assert json.loads(path.read_text(encoding="utf-8")) == report
+
+
+def test_compute_metrics_with_verify():
+    y_true = ["scam", "scam", "scam", "scam", "legit", "legit", "legit", "legit"]
+    y_pred = ["scam", "scam", "verify", "legit", "legit", "legit", "verify", "scam"]
+    m = compute_metrics(y_true, y_pred)
+    assert m["confusion"] == {"tp": 2, "tn": 2, "fp": 1, "fn": 1, "scam_verify": 1, "legit_verify": 1}
+    assert m["recall"] == pytest.approx(2 / 4)
+    assert m["warned_recall"] == pytest.approx(3 / 4)
+    assert m["false_alarm_rate"] == pytest.approx(1 / 4)
+    assert m["verify_rate"] == pytest.approx(2 / 8)
+    assert m["precision"] == pytest.approx(2 / 3)
+    assert m["accuracy"] == pytest.approx(4 / 8)
