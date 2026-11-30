@@ -6,8 +6,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from classifier import DEFAULT_MODEL, DEFAULT_PROMPT_VERSION, ChatClient, ClassificationError, classify
+from classifier import DEFAULT_MODEL, DEFAULT_PROMPT_VERSION, ChatClient, Classification, ClassificationError, classify
 from dataset import DEFAULT_DATASET, load_messages
+from resources import load_resources
+from rules import apply_rules
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
 
@@ -56,8 +58,9 @@ def run_benchmark(
     client: ChatClient | None = None,
     model: str = DEFAULT_MODEL,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    rules: bool = False,
 ) -> dict:
-    """Класифікує всі повідомлення датасету і повертає звіт."""
+    """Класифікує всі повідомлення датасету і повертає звіт; rules — застосувати шар правил."""
     messages = load_messages(dataset_path)
     items = []
     start = time.perf_counter()
@@ -65,6 +68,8 @@ def run_benchmark(
         t0 = time.perf_counter()
         try:
             result = classify(msg.text, client=client, model=model, prompt_version=prompt_version)
+            if rules:
+                result = apply_rules(msg.text, result, load_resources())
             pred, confidence, reason = result.label, result.confidence, result.reason
         except ClassificationError as exc:
             pred, confidence, reason = None, None, str(exc)
@@ -80,6 +85,7 @@ def run_benchmark(
     return {
         "model": model,
         "prompt_version": prompt_version,
+        "rules": rules,
         "dataset": str(dataset_path),
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "seconds_total": round(time.perf_counter() - start, 2),
@@ -88,13 +94,31 @@ def run_benchmark(
     }
 
 
+def rescore_report(report: dict) -> dict:
+    """Застосовує шар правил до збереженого звіту без повторного запуску моделі."""
+    if report.get("rules"):
+        raise ValueError("правила до цього звіту вже застосовано")
+    resources = load_resources()
+    items = []
+    for item in report["items"]:
+        new = dict(item)
+        if item["predicted"] is not None:
+            result = Classification(label=item["predicted"], confidence=item["confidence"], reason=item["reason"])
+            result = apply_rules(item["text"], result, resources)
+            new.update(predicted=result.label, reason=result.reason)
+        items.append(new)
+    rescored = {**report, "rules": True, "rescored_from": report["timestamp"], "items": items}
+    rescored["metrics"] = compute_metrics([i["label"] for i in items], [i["predicted"] for i in items])
+    return rescored
+
+
 def save_report(report: dict, results_dir: Path = RESULTS_DIR) -> Path:
     """Зберігає звіт у JSON; назва містить модель і час запуску."""
     results_dir.mkdir(parents=True, exist_ok=True)
     safe_model = report["model"].replace(":", "_").replace("/", "_")
     stamp = report["timestamp"].replace(":", "").replace("-", "")
     dataset = Path(report.get("dataset", "data")).stem
-    prompt = report.get("prompt_version", "unknown")
+    prompt = report.get("prompt_version", "unknown") + ("-rules" if report.get("rules") else "")
     path = results_dir / f"benchmark_{safe_model}_{prompt}_{dataset}_{stamp}.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -105,12 +129,18 @@ def main() -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
     parser.add_argument("--prompt", default=DEFAULT_PROMPT_VERSION, help="версія промпту (v1–v5)")
+    parser.add_argument("--rules", action="store_true", help="застосувати шар правил (src/rules.py)")
+    parser.add_argument("--rescore", metavar="REPORT", help="застосувати правила до збереженого звіту без моделі")
     args = parser.parse_args()
 
-    report = run_benchmark(args.dataset, model=args.model, prompt_version=args.prompt)
+    if args.rescore:
+        report = rescore_report(json.loads(Path(args.rescore).read_text(encoding="utf-8")))
+    else:
+        report = run_benchmark(args.dataset, model=args.model, prompt_version=args.prompt, rules=args.rules)
     path = save_report(report)
     m = report["metrics"]
-    print(f"Модель: {report['model']}, промпт: {report['prompt_version']}, час: {report['seconds_total']} с")
+    rules_note = " + правила" if report.get("rules") else ""
+    print(f"Модель: {report['model']}, промпт: {report['prompt_version']}{rules_note}, час: {report['seconds_total']} с")
     print(f"accuracy={m['accuracy']:.3f} precision={m['precision']:.3f} "
           f"recall={m['recall']:.3f} f1={m['f1']:.3f} errors={m['errors']}")
     print(f"warned_recall={m['warned_recall']:.3f} false_alarm_rate={m['false_alarm_rate']:.3f} "

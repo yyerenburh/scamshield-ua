@@ -79,3 +79,37 @@ def test_compute_metrics_with_verify():
     assert m["verify_rate"] == pytest.approx(2 / 8)
     assert m["precision"] == pytest.approx(2 / 3)
     assert m["accuracy"] == pytest.approx(4 / 8)
+
+
+def test_rescore_report_applies_rules_without_model():
+    from benchmark import rescore_report
+    report = {
+        "model": "m", "prompt_version": "v3", "dataset": "d.csv", "timestamp": "2026-11-30T10:00:00",
+        "items": [
+            {"text": "Укрпошта: 1000 грн «Зимової підтримки» зараховано", "label": "legit",
+             "predicted": "scam", "confidence": 0.9, "reason": "r"},
+            {"text": "Зимова підтримка: оформіть на zymova.site", "label": "scam",
+             "predicted": "scam", "confidence": 0.9, "reason": "r"},
+            {"text": "Зламана відповідь", "label": "legit", "predicted": None, "confidence": None, "reason": "e"},
+        ],
+    }
+    rescored = rescore_report(report)
+    assert [i["predicted"] for i in rescored["items"]] == ["verify", "scam", None]
+    assert rescored["rules"] is True and rescored["rescored_from"] == "2026-11-30T10:00:00"
+    assert rescored["metrics"]["confusion"]["legit_verify"] == 1
+    assert report["items"][0]["predicted"] == "scam"  # оригінал не змінено
+    with pytest.raises(ValueError):
+        rescore_report(rescored)
+
+
+def test_run_benchmark_with_rules(tmp_csv, make_client):
+    path = tmp_csv('text,label,source\n"Дія: «Зимову підтримку» зараховано",legit,synthetic\n')
+    report = run_benchmark(path, client=make_client(lambda kwargs: answer("scam")), rules=True)
+    assert report["rules"] is True
+    assert report["items"][0]["predicted"] == "verify"
+
+
+def test_save_report_marks_rules(tmp_path):
+    report = {"model": "m", "prompt_version": "v3", "rules": True, "dataset": "x/holdout.csv",
+              "timestamp": "2026-11-30T10:00:00", "metrics": {}, "items": []}
+    assert save_report(report, results_dir=tmp_path).name == "benchmark_m_v3-rules_holdout_20261130T100000.json"
