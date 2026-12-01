@@ -95,7 +95,7 @@ def test_rescore_report_applies_rules_without_model():
     }
     rescored = rescore_report(report)
     assert [i["predicted"] for i in rescored["items"]] == ["verify", "scam", None]
-    assert rescored["rules"] is True and rescored["rescored_from"] == "2026-11-30T10:00:00"
+    assert rescored["rules"] == "r2" and rescored["rescored_from"] == "2026-11-30T10:00:00"
     assert rescored["metrics"]["confusion"]["legit_verify"] == 1
     assert report["items"][0]["predicted"] == "scam"  # оригінал не змінено
     with pytest.raises(ValueError):
@@ -105,7 +105,7 @@ def test_rescore_report_applies_rules_without_model():
 def test_run_benchmark_with_rules(tmp_csv, make_client):
     path = tmp_csv('text,label,source\n"Дія: «Зимову підтримку» зараховано",legit,synthetic\n')
     report = run_benchmark(path, client=make_client(lambda kwargs: answer("scam")), rules=True)
-    assert report["rules"] is True
+    assert report["rules"] == "r2"
     assert report["items"][0]["predicted"] == "verify"
 
 
@@ -113,3 +113,48 @@ def test_save_report_marks_rules(tmp_path):
     report = {"model": "m", "prompt_version": "v3", "rules": True, "dataset": "x/holdout.csv",
               "timestamp": "2026-11-30T10:00:00", "metrics": {}, "items": []}
     assert save_report(report, results_dir=tmp_path).name == "benchmark_m_v3-rules_holdout_20261130T100000.json"
+
+
+def test_save_report_rules_versions(tmp_path):
+    base = {"model": "m", "prompt_version": "v3", "dataset": "x/h.csv",
+            "timestamp": "2026-11-30T10:00:00", "metrics": {}, "items": []}
+    assert save_report({**base, "rules": "r2+check"}, results_dir=tmp_path).name.startswith("benchmark_m_v3-rules-r2-check_h_")
+    assert save_report({**base, "rules": False}, results_dir=tmp_path).name.startswith("benchmark_m_v3_h_")
+
+
+def _action_answer(asks):
+    return json.dumps({"asks_action": asks, "action": ""})
+
+
+def test_run_benchmark_with_action_check(tmp_csv, make_client):
+    path = tmp_csv('text,label,source\n"Дія: «Зимову підтримку» зараховано",legit,synthetic\n'
+                   '"Привіт, як справи?",legit,synthetic\n')
+
+    def responder(kwargs):
+        if "asks_action" in json.dumps(kwargs["format"]):
+            return _action_answer(True)
+        return answer("scam")
+
+    client = make_client(responder)
+    report = run_benchmark(path, client=client, rules=True, action_check=True)
+    assert report["rules"] == "r2+check"
+    assert report["action_checks"] == 1  # лише кандидат на verify
+    assert [i["predicted"] for i in report["items"]] == ["scam", "scam"]
+
+
+def test_rescore_with_action_check(make_client):
+    from benchmark import rescore_report
+    report = {"model": "m", "prompt_version": "v3", "dataset": "d.csv", "timestamp": "2026-11-30T10:00:00",
+              "items": [{"text": "Дія: «Зимову підтримку» зараховано", "label": "legit",
+                         "predicted": "scam", "confidence": 0.9, "reason": "r"}]}
+    client = make_client(lambda kwargs: _action_answer(False))
+    rescored = rescore_report(report, action_check=True, client=client)
+    assert rescored["rules"] == "r2+check" and rescored["action_checks"] == 1
+    assert rescored["items"][0]["predicted"] == "verify"
+
+
+def test_action_checker_is_conservative_on_bad_answer(make_client):
+    from benchmark import ActionChecker
+    checker = ActionChecker(make_client(lambda kwargs: "не json"), "m")
+    assert checker("текст") is True
+    assert checker.calls == 1

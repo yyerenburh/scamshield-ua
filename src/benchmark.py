@@ -6,12 +6,44 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from classifier import DEFAULT_MODEL, DEFAULT_PROMPT_VERSION, ChatClient, Classification, ClassificationError, classify
+from classifier import (
+    DEFAULT_MODEL,
+    DEFAULT_PROMPT_VERSION,
+    ChatClient,
+    Classification,
+    ClassificationError,
+    asks_for_action,
+    classify,
+)
 from dataset import DEFAULT_DATASET, load_messages
 from resources import load_resources
-from rules import apply_rules
+from rules import RULES_VERSION, apply_rules
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
+
+
+class ActionChecker:
+    """Друга перевірка для правил: питає модель, чи просить повідомлення щось зробити.
+
+    Якщо модель відповіла некоректно, вважаємо, що дію просять: мітка лишиться scam.
+    """
+
+    def __init__(self, client: ChatClient | None = None, model: str = DEFAULT_MODEL):
+        self.client = client
+        self.model = model
+        self.calls = 0
+
+    def __call__(self, text: str) -> bool:
+        self.calls += 1
+        try:
+            return asks_for_action(text, client=self.client, model=self.model).asks_action
+        except ClassificationError:
+            return True
+
+
+def rules_tag(action_check: bool) -> str:
+    """Позначка версії правил у звіті: r2 або r2+check."""
+    return RULES_VERSION + ("+check" if action_check else "")
 
 
 def compute_metrics(y_true: list[str], y_pred: list[str | None]) -> dict:
@@ -59,9 +91,14 @@ def run_benchmark(
     model: str = DEFAULT_MODEL,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     rules: bool = False,
+    action_check: bool = False,
 ) -> dict:
-    """Класифікує всі повідомлення датасету і повертає звіт; rules — застосувати шар правил."""
+    """Класифікує всі повідомлення датасету і повертає звіт.
+
+    rules — застосувати шар правил; action_check — друге питання до моделі для кандидатів на verify.
+    """
     messages = load_messages(dataset_path)
+    checker = ActionChecker(client, model) if rules and action_check else None
     items = []
     start = time.perf_counter()
     for msg in messages:
@@ -69,7 +106,7 @@ def run_benchmark(
         try:
             result = classify(msg.text, client=client, model=model, prompt_version=prompt_version)
             if rules:
-                result = apply_rules(msg.text, result, load_resources())
+                result = apply_rules(msg.text, result, load_resources(), asks_action=checker)
             pred, confidence, reason = result.label, result.confidence, result.reason
         except ClassificationError as exc:
             pred, confidence, reason = None, None, str(exc)
@@ -85,7 +122,8 @@ def run_benchmark(
     return {
         "model": model,
         "prompt_version": prompt_version,
-        "rules": rules,
+        "rules": rules_tag(action_check) if rules else False,
+        "action_checks": checker.calls if checker else 0,
         "dataset": str(dataset_path),
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "seconds_total": round(time.perf_counter() - start, 2),
@@ -94,20 +132,25 @@ def run_benchmark(
     }
 
 
-def rescore_report(report: dict) -> dict:
-    """Застосовує шар правил до збереженого звіту без повторного запуску моделі."""
+def rescore_report(report: dict, action_check: bool = False, client: ChatClient | None = None) -> dict:
+    """Застосовує шар правил до збереженого звіту без повторної класифікації.
+
+    З action_check модель викликається лише для кандидатів на зниження до verify.
+    """
     if report.get("rules"):
         raise ValueError("правила до цього звіту вже застосовано")
     resources = load_resources()
+    checker = ActionChecker(client, report["model"]) if action_check else None
     items = []
     for item in report["items"]:
         new = dict(item)
         if item["predicted"] is not None:
             result = Classification(label=item["predicted"], confidence=item["confidence"], reason=item["reason"])
-            result = apply_rules(item["text"], result, resources)
+            result = apply_rules(item["text"], result, resources, asks_action=checker)
             new.update(predicted=result.label, reason=result.reason)
         items.append(new)
-    rescored = {**report, "rules": True, "rescored_from": report["timestamp"], "items": items}
+    rescored = {**report, "rules": rules_tag(action_check), "action_checks": checker.calls if checker else 0,
+                "rescored_from": report["timestamp"], "items": items}
     rescored["metrics"] = compute_metrics([i["label"] for i in items], [i["predicted"] for i in items])
     return rescored
 
@@ -118,7 +161,10 @@ def save_report(report: dict, results_dir: Path = RESULTS_DIR) -> Path:
     safe_model = report["model"].replace(":", "_").replace("/", "_")
     stamp = report["timestamp"].replace(":", "").replace("-", "")
     dataset = Path(report.get("dataset", "data")).stem
-    prompt = report.get("prompt_version", "unknown") + ("-rules" if report.get("rules") else "")
+    rules = report.get("rules")
+    # rules=True — старі звіти з правилом r1; рядок — версія правил (r2, r2+check).
+    suffix = "-rules" if rules is True else (f"-rules-{rules.replace('+', '-')}" if rules else "")
+    prompt = report.get("prompt_version", "unknown") + suffix
     path = results_dir / f"benchmark_{safe_model}_{prompt}_{dataset}_{stamp}.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -130,16 +176,23 @@ def main() -> None:
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
     parser.add_argument("--prompt", default=DEFAULT_PROMPT_VERSION, help="версія промпту (v1–v5)")
     parser.add_argument("--rules", action="store_true", help="застосувати шар правил (src/rules.py)")
-    parser.add_argument("--rescore", metavar="REPORT", help="застосувати правила до збереженого звіту без моделі")
+    parser.add_argument("--rescore", metavar="REPORT", help="застосувати правила до збереженого звіту без класифікації")
+    parser.add_argument("--action-check", action="store_true",
+                        help="з правилами: друге питання до моделі для кандидатів на verify")
     args = parser.parse_args()
 
     if args.rescore:
-        report = rescore_report(json.loads(Path(args.rescore).read_text(encoding="utf-8")))
+        report = rescore_report(json.loads(Path(args.rescore).read_text(encoding="utf-8")),
+                                action_check=args.action_check)
     else:
-        report = run_benchmark(args.dataset, model=args.model, prompt_version=args.prompt, rules=args.rules)
+        report = run_benchmark(args.dataset, model=args.model, prompt_version=args.prompt,
+                               rules=args.rules, action_check=args.action_check)
     path = save_report(report)
     m = report["metrics"]
-    rules_note = " + правила" if report.get("rules") else ""
+    rules = report.get("rules")
+    rules_note = f" + правила {'r1' if rules is True else rules}" if rules else ""
+    if report.get("action_checks"):
+        rules_note += f" (питань про дію: {report['action_checks']})"
     print(f"Модель: {report['model']}, промпт: {report['prompt_version']}{rules_note}, час: {report['seconds_total']} с")
     print(f"accuracy={m['accuracy']:.3f} precision={m['precision']:.3f} "
           f"recall={m['recall']:.3f} f1={m['f1']:.3f} errors={m['errors']}")

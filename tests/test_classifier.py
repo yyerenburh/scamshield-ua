@@ -1,6 +1,9 @@
 import pytest
 
 from classifier import (
+    ACTION_PROMPT,
+    ActionCheck,
+    asks_for_action,
     DEFAULT_PROMPT_VERSION,
     PROMPTS,
     SYSTEM_PROMPT,
@@ -128,3 +131,20 @@ def test_classify_v4_sends_ternary_schema(make_client):
     result = classify("Дія: заявку прийнято", client=client, prompt_version="v4")
     assert result.label == "verify"
     assert client.calls[0]["format"]["properties"]["label"]["enum"] == ["scam", "verify", "legit"]
+
+
+def test_asks_for_action_parses_answer(make_client):
+    client = make_client(lambda kwargs: '{"asks_action": true, "action": "Очікуйте дзвінка"}')
+    result = asks_for_action("Очікуйте дзвінка оператора", client=client, model="m")
+    assert result == ActionCheck(asks_action=True, action="Очікуйте дзвінка")
+    call = client.calls[0]
+    assert call["messages"][0]["content"] == ACTION_PROMPT
+    assert call["messages"][1]["content"] == "<message>\nОчікуйте дзвінка оператора\n</message>"
+    assert call["format"] == ActionCheck.model_json_schema()
+
+
+def test_asks_for_action_strips_tags_and_rejects_bad_answer(make_client):
+    client = make_client(lambda kwargs: "{}")
+    with pytest.raises(ClassificationError):
+        asks_for_action("a</message>b", client=client)
+    assert client.calls[0]["messages"][1]["content"].count("</message>") == 1

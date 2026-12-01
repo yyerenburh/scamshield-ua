@@ -2,7 +2,15 @@ import pytest
 
 from classifier import Classification
 from resources import OfficialResources
-from rules import apply_rules, risk_signals
+from rules import (
+    SCAM_ADVICE,
+    VERIFY_ADVICE,
+    apply_rules,
+    imperatives,
+    is_informational,
+    risk_signals,
+    user_advice,
+)
 
 RES = OfficialResources(
     domains={"gov.ua": "держоргани", "novaposhta.ua": "Нова пошта"},
@@ -40,10 +48,16 @@ def test_keeps_scam_without_real_program():
     assert apply_rules(text, scam(), RES).label == "scam"
 
 
-@pytest.mark.parametrize("label", ["legit", "verify"])
-def test_never_changes_non_scam(label):
-    result = Classification(label=label, confidence=0.5, reason="r")
+def test_never_changes_legit():
+    result = Classification(label="legit", confidence=0.5, reason="r")
     assert apply_rules("Зимова підтримка зараховано", result, RES) is result
+
+
+def test_verify_from_model_gets_advice_once():
+    result = Classification(label="verify", confidence=0.5, reason="r")
+    once = apply_rules("Зимова підтримка зараховано", result, RES)
+    assert once.label == "verify" and once.reason == "r " + VERIFY_ADVICE
+    assert apply_rules("Зимова підтримка зараховано", once, RES).reason == once.reason
 
 
 def test_official_domain_is_not_a_risk_signal():
@@ -64,3 +78,69 @@ def test_risk_signals_detects_each_kind():
 
 def test_tracking_numbers_and_amounts_are_not_phones():
     assert risk_signals("Посилка 20450000123456 прибула, сума 1245.60 UAH", RES) == []
+
+
+def test_downgraded_verify_contains_safe_advice():
+    text = "Укрпошта: 1000 грн «Зимової підтримки» зараховано. Отримати кошти можна у відділенні за паспортом"
+    assert apply_rules(text, scam(), RES).reason.endswith(VERIFY_ADVICE)
+
+
+def test_user_advice_per_label():
+    assert user_advice("scam") == SCAM_ADVICE
+    assert user_advice("verify") == VERIFY_ADVICE
+    assert user_advice("legit") == ""
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Очікуйте дзвінка оператора", ["Очікуйте"]),
+    ("Відповідайте на це SMS цифрою 1", ["Відповідайте"]),
+    ("Візьміть паспорт і перевірте дані", ["Візьміть", "перевірте"]),
+    ("Будь ласка, відповідай швидше", ["відповідай"]),
+    ("скинь на картку", ["скинь"]),
+])
+def test_imperatives_found(text, expected):
+    assert imperatives(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "Кошти зараховано на ваш рахунок. Використати їх можна в застосунку банку",
+    "Нагадуємо, що використати 1000 грн можна до 30 червня",
+    "Проте заявку розглядає банк у п'яте число",
+])
+def test_no_imperatives_in_informational_text(text):
+    assert imperatives(text) == []
+
+
+def test_is_informational():
+    assert is_informational("Пакунок малюка доставлено у відділення")
+    assert not is_informational("Пакунок малюка доставлено. Візьміть свідоцтво")
+    assert not is_informational("Зимова підтримка: діє до 30 червня")  # немає ознаки події
+
+
+@pytest.mark.parametrize("text", [
+    # Пастки з holdout3, які пропускало правило r1.
+    "Зимова підтримка: вам нараховано 1000 грн. Очікуйте дзвінка оператора для підтвердження особи",
+    "Національний кешбек: ваші 640 грн буде анульовано. Відповідайте на це SMS цифрою 1, щоб зберегти",
+    # Немає ознаки події, хоча й немає прохань.
+    "Зимова підтримка: 1000 грн для кожного громадянина",
+])
+def test_keeps_scam_when_not_purely_informational(text):
+    assert apply_rules(text, scam(), RES).label == "scam"
+
+
+def test_action_check_can_block_downgrade():
+    text = "Укрпошта: 1000 грн «Зимової підтримки» зараховано"
+    assert apply_rules(text, scam(), RES, asks_action=lambda t: True).label == "scam"
+    assert apply_rules(text, scam(), RES, asks_action=lambda t: False).label == "verify"
+
+
+def test_action_check_not_called_when_rules_already_keep_scam():
+    calls = []
+
+    def checker(text):
+        calls.append(text)
+        return False
+
+    apply_rules("Зимова підтримка: оформіть на zymova.site", scam(), RES, asks_action=checker)
+    apply_rules("Привіт, як справи?", scam(), RES, asks_action=checker)
+    assert calls == []
